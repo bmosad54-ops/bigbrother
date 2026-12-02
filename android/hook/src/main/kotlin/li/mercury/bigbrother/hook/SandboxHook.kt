@@ -95,6 +95,8 @@ internal class SandboxHook(private val module: XposedInterface) {
             }
             return
         }
+        runCatching { File(DIAG_PATH).writeText("") }
+        log(Log.INFO, "hook install start sdk=${Build.VERSION.SDK_INT} build=diag2")
         attach("ANDROID_ID", androidId, ::hookAndroidId)
         attach("app list", appList) { hookAppList(classLoader) }
         attach("file grants", uriGrants) { hookUriGrants(classLoader) }
@@ -135,7 +137,7 @@ internal class SandboxHook(private val module: XposedInterface) {
             if (install()) return
             log(Log.WARN, "sandbox $name hook found no target")
         } catch (e: Throwable) {
-            log(Log.ERROR, "could not install the sandbox $name hook: ${e.javaClass.name}: ${e.message}")
+            log(Log.ERROR, "could not install the sandbox $name hook: ${e.stackTraceToString().take(800)}")
         }
         health.markIncompatible()
     }
@@ -330,6 +332,7 @@ internal class SandboxHook(private val module: XposedInterface) {
     private fun log(priority: Int, message: String) {
         // Diagnostics must not cause an uncaught exception in system_server.
         runCatching { module.log(priority, TAG, message) }
+        runCatching { File(DIAG_PATH).appendText("$priority $message\n") }
     }
 
     internal class Health(private val onDegraded: (String) -> Unit) {
@@ -644,6 +647,7 @@ internal class SandboxHook(private val module: XposedInterface) {
 
         const val LIST_PATH = "/data/system/big_brother_sandbox"
         const val STATUS_PATH = "/data/system/big_brother_sandbox.status"
+        const val DIAG_PATH = "/data/system/big_brother_hook_diag.txt"
 
         /** A different value at every boot. */
         const val BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
