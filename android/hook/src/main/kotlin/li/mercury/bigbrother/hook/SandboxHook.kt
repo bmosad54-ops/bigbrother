@@ -26,7 +26,9 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
+import android.util.ArrayMap
 import android.util.Log
+import android.util.SparseArray
 import io.github.libxposed.api.XposedInterface
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.File
@@ -96,7 +98,7 @@ internal class SandboxHook(private val module: XposedInterface) {
             return
         }
         runCatching { File(DIAG_PATH).writeText("") }
-        log(Log.INFO, "hook install start sdk=${Build.VERSION.SDK_INT} build=diag2")
+        log(Log.INFO, "hook install start sdk=${Build.VERSION.SDK_INT} build=v4")
         attach("ANDROID_ID", androidId, ::hookAndroidId)
         attach("app list", appList) { hookAppList(classLoader) }
         attach("file grants", uriGrants) { hookUriGrants(classLoader) }
@@ -178,44 +180,63 @@ internal class SandboxHook(private val module: XposedInterface) {
     @SuppressLint("PrivateApi")
     private fun hookUriGrants(classLoader: ClassLoader): Boolean {
         val grant = Class.forName(URI_PERMISSION_CLASS, false, classLoader)
-        // Vendor builds may add overloads or move fields to a base class, so
-        // look through the hierarchy and hook every int -> int getStrength.
-        val declared = generateSequence<Class<*>>(grant) { it.superclass }
+        val ownedModeFlags = intField(grant, "ownedModeFlags") ?: return false
+        val globalModeFlags = intField(grant, "globalModeFlags") ?: return false
+        val methods = generateSequence<Class<*>>(grant) { it.superclass }
             .takeWhile { it != Any::class.java }
             .flatMap { it.declaredMethods.asSequence() }
+            .filter { it.name == "getStrength" && !Modifier.isStatic(it.modifiers) }
             .toList()
-        val methods = declared.filter { it.name == "getStrength" && !Modifier.isStatic(it.modifiers) }
-        val matching = methods.filter { it.signature().matches("int", "int") }
-        if (matching.isEmpty() || matching.size != methods.size) {
-            log(Log.WARN, "file grants: getStrength overloads ${methods.map { it.signature() }}")
-            log(Log.WARN, "UriPermission methods: " + grant.declaredMethods.joinToString { m -> m.name + m.parameterTypes.map { p -> p.simpleName } + ":" + m.returnType.simpleName })
-            log(Log.WARN, "UriPermission fields: " + grant.declaredFields.joinToString { f -> f.name + ":" + f.type.simpleName })
-            runCatching {
-                val svc = Class.forName("com.android.server.uri.UriGrantsManagerService", false, classLoader)
-                log(Log.WARN, "UGMS methods: " + svc.declaredMethods.filter { m -> m.name.contains("Permission") || m.name.contains("check") || m.name.contains("Grant") }.joinToString { m -> m.name + m.parameterTypes.map { p -> p.simpleName } + ":" + m.returnType.simpleName })
-            }
+        if (methods.isNotEmpty()) {
+            val matching = methods.filter { it.signature().matches("int", "int") }
+            if (matching.size != methods.size) return false
+            val targetUid = intField(grant, "targetUid") ?: return false
+            val hooker = UriGrantHooker(uriGrants, list, targetUid, ownedModeFlags, globalModeFlags)
+            for (method in matching) module.hook(method).intercept(hooker)
+            return true
+        }
+        // Android 17 builds inline getStrength into its only caller, which is
+        // the system's check of a uid's grant. Hook that check instead.
+        return hookUriCheck(classLoader, grant, ownedModeFlags, globalModeFlags)
+    }
+
+    private fun intField(type: Class<*>, name: String): Field? {
+        val found = generateSequence<Class<*>>(type) { it.superclass }
+            .takeWhile { it != Any::class.java }
+            .mapNotNull { c -> c.declaredFields.firstOrNull { it.name == name } }
+            .firstOrNull()
+        if (found == null || found.type != Int::class.javaPrimitiveType || Modifier.isStatic(found.modifiers)) {
+            log(Log.WARN, "file grants: unusable field " + name)
+            return null
+        }
+        return found.apply { isAccessible = true }
+    }
+
+    private fun fieldOf(type: Class<*>, name: String, expected: Class<*>): Field? {
+        val found = type.declaredFields.firstOrNull { it.name == name }
+        if (found == null || found.type != expected || Modifier.isStatic(found.modifiers)) {
+            log(Log.WARN, "file grants: unusable field " + name + " of " + type.name)
+            return null
+        }
+        return found.apply { isAccessible = true }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun hookUriCheck(classLoader: ClassLoader, grant: Class<*>, owned: Field, global: Field): Boolean {
+        val service = Class.forName(URI_SERVICE_CLASS, false, classLoader)
+        val grantUriClass = Class.forName(GRANT_URI_CLASS, false, classLoader)
+        val methods = service.declaredMethods.filter { it.name == "checkUriPermissionLocked" && !Modifier.isStatic(it.modifiers) }
+        val method = methods.singleOrNull()
+        if (method == null || !method.signature().matches("boolean", GRANT_URI_CLASS, "int", "int")) {
+            log(Log.WARN, "file grants: checkUriPermissionLocked shapes " + methods.map { it.signature() })
             return false
         }
-        val field = { name: String ->
-            val found = generateSequence<Class<*>>(grant) { it.superclass }
-                .takeWhile { it != Any::class.java }
-                .mapNotNull { c -> c.declaredFields.firstOrNull { it.name == name } }
-                .firstOrNull()
-            if (found == null) {
-                log(Log.WARN, "file grants: no field $name; fields ${grant.declaredFields.map { it.name + ":" + it.type.name }}")
-                null
-            } else if (found.type != Int::class.javaPrimitiveType || Modifier.isStatic(found.modifiers)) {
-                log(Log.WARN, "file grants: field $name has type ${found.type.name}")
-                null
-            } else {
-                found.apply { isAccessible = true }
-            }
-        }
-        val targetUid = field("targetUid") ?: return false
-        val ownedModeFlags = field("ownedModeFlags") ?: return false
-        val globalModeFlags = field("globalModeFlags") ?: return false
-        val hooker = UriGrantHooker(uriGrants, list, targetUid, ownedModeFlags, globalModeFlags)
-        for (method in matching) module.hook(method).intercept(hooker)
+        val granted = fieldOf(service, "mGrantedUriPermissions", SparseArray::class.java) ?: return false
+        val grantedUri = fieldOf(grantUriClass, "uri", Uri::class.java) ?: return false
+        val prefix = fieldOf(grantUriClass, "prefix", Boolean::class.javaPrimitiveType!!) ?: return false
+        val permissionUri = fieldOf(grant, "uri", grantUriClass) ?: return false
+        module.hook(method).intercept(UriCheckHooker(uriGrants, list, granted, grantedUri, prefix, permissionUri, owned, global))
+        log(Log.INFO, "file grants: hooked checkUriPermissionLocked")
         return true
     }
 
@@ -506,6 +527,49 @@ internal class SandboxHook(private val module: XposedInterface) {
     }
 
     /**
+     * [UriGrantHooker] for builds where getStrength is gone: the system's
+     * check of a uid's grant, answered from the grants of the moment alone.
+     * Named class, not a lambda: see `ProviderHook.RecordingHooker`.
+     */
+    private class UriCheckHooker(
+        health: Health,
+        private val list: SandboxList,
+        private val granted: Field,
+        private val grantedUri: Field,
+        private val prefix: Field,
+        private val permissionUri: Field,
+        private val ownedModeFlags: Field,
+        private val globalModeFlags: Field,
+    ) : FailSafeHooker(health, "file grants") {
+        override fun replacement(chain: XposedInterface.Chain): Any? {
+            val uid = chain.getArg(1) as Int
+            if (!list.isolatesStorageOf(uid)) return null
+            val modeFlags = chain.getArg(2) as Int
+            // A persistable grant is never one of the moment.
+            if (modeFlags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0) return false
+            val grantUri = chain.getArg(0) ?: return null
+            val wanted = grantedUri.get(grantUri) as Uri
+            val all = granted.get(chain.thisObject) as SparseArray<*>
+            @Suppress("UNCHECKED_CAST")
+            val perms = all.get(uid) as ArrayMap<Any, Any>? ?: return false
+            val exact = perms.get(grantUri)
+            if (exact != null && ofTheMoment(exact, modeFlags)) return true
+            for (i in 0 until perms.size) {
+                val perm = perms.valueAt(i)
+                val held = permissionUri.get(perm) ?: continue
+                if (!prefix.getBoolean(held)) continue
+                val heldUri = grantedUri.get(held) as Uri
+                val matches = HiddenApiBypass.invoke(Uri::class.java, wanted, "isPathPrefixMatch", heldUri) as Boolean
+                if (matches && ofTheMoment(perm, modeFlags)) return true
+            }
+            return false
+        }
+
+        private fun ofTheMoment(perm: Any, modeFlags: Int): Boolean =
+            strengthOfTheMoment(modeFlags, ownedModeFlags.getInt(perm), globalModeFlags.getInt(perm)) >= STRENGTH_OWNED
+    }
+
+    /**
      * Says that a package whose uid gets no advertising ID does not hold
      * [AD_ID_PERMISSION]. Named class, not a lambda: see
      * `ProviderHook.RecordingHooker`.
@@ -675,6 +739,8 @@ internal class SandboxHook(private val module: XposedInterface) {
 
         /** Android 11 and later. */
         const val URI_PERMISSION_CLASS = "com.android.server.uri.UriPermission"
+        const val URI_SERVICE_CLASS = "com.android.server.uri.UriGrantsManagerService"
+        const val GRANT_URI_CLASS = "com.android.server.uri.GrantUri"
 
         val FILTER_CLASSES = listOf(
             // Android 13 to 17.
