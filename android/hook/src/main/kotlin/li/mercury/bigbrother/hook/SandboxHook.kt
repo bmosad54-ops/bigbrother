@@ -550,6 +550,7 @@ internal class SandboxHook(private val module: XposedInterface) {
             val grantUri = chain.getArg(0) ?: return null
             val wanted = grantedUri.get(grantUri) as Uri
             val all = granted.get(chain.thisObject) as SparseArray<*>
+
             @Suppress("UNCHECKED_CAST")
             val perms = all.get(uid) as ArrayMap<Any, Any>? ?: return false
             val exact = perms.get(grantUri)
@@ -565,8 +566,7 @@ internal class SandboxHook(private val module: XposedInterface) {
             return false
         }
 
-        private fun ofTheMoment(perm: Any, modeFlags: Int): Boolean =
-            strengthOfTheMoment(modeFlags, ownedModeFlags.getInt(perm), globalModeFlags.getInt(perm)) >= STRENGTH_OWNED
+        private fun ofTheMoment(perm: Any, modeFlags: Int): Boolean = strengthOfTheMoment(modeFlags, ownedModeFlags.getInt(perm), globalModeFlags.getInt(perm)) >= STRENGTH_OWNED
     }
 
     /**
