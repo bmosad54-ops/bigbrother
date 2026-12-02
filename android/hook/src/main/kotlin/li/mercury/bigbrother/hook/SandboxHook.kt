@@ -134,8 +134,8 @@ internal class SandboxHook(private val module: XposedInterface) {
         try {
             if (install()) return
             log(Log.WARN, "sandbox $name hook found no target")
-        } catch (_: Throwable) {
-            log(Log.ERROR, "could not install the sandbox $name hook")
+        } catch (e: Throwable) {
+            log(Log.ERROR, "could not install the sandbox $name hook: ${e.javaClass.name}: ${e.message}")
         }
         health.markIncompatible()
     }
@@ -176,21 +176,38 @@ internal class SandboxHook(private val module: XposedInterface) {
     @SuppressLint("PrivateApi")
     private fun hookUriGrants(classLoader: ClassLoader): Boolean {
         val grant = Class.forName(URI_PERMISSION_CLASS, false, classLoader)
-        val method = grant.declaredMethods.asList().targets("getStrength") { it.matches("int", "int") }?.singleOrNull() ?: return false
+        // Vendor builds may add overloads or move fields to a base class, so
+        // look through the hierarchy and hook every int -> int getStrength.
+        val declared = generateSequence<Class<*>>(grant) { it.superclass }
+            .takeWhile { it != Any::class.java }
+            .flatMap { it.declaredMethods.asSequence() }
+            .toList()
+        val methods = declared.filter { it.name == "getStrength" && !Modifier.isStatic(it.modifiers) }
+        val matching = methods.filter { it.signature().matches("int", "int") }
+        if (matching.isEmpty() || matching.size != methods.size) {
+            log(Log.WARN, "file grants: getStrength overloads ${methods.map { it.signature() }}")
+            return false
+        }
         val field = { name: String ->
-            grant.getDeclaredField(name).apply {
-                check(type == Int::class.javaPrimitiveType && !Modifier.isStatic(modifiers))
-                isAccessible = true
+            val found = generateSequence<Class<*>>(grant) { it.superclass }
+                .takeWhile { it != Any::class.java }
+                .mapNotNull { c -> c.declaredFields.firstOrNull { it.name == name } }
+                .firstOrNull()
+            if (found == null) {
+                log(Log.WARN, "file grants: no field $name; fields ${grant.declaredFields.map { it.name + ":" + it.type.name }}")
+                null
+            } else if (found.type != Int::class.javaPrimitiveType || Modifier.isStatic(found.modifiers)) {
+                log(Log.WARN, "file grants: field $name has type ${found.type.name}")
+                null
+            } else {
+                found.apply { isAccessible = true }
             }
         }
-        val hooker = UriGrantHooker(
-            uriGrants,
-            list,
-            targetUid = field("targetUid"),
-            ownedModeFlags = field("ownedModeFlags"),
-            globalModeFlags = field("globalModeFlags"),
-        )
-        module.hook(method).intercept(hooker)
+        val targetUid = field("targetUid") ?: return false
+        val ownedModeFlags = field("ownedModeFlags") ?: return false
+        val globalModeFlags = field("globalModeFlags") ?: return false
+        val hooker = UriGrantHooker(uriGrants, list, targetUid, ownedModeFlags, globalModeFlags)
+        for (method in matching) module.hook(method).intercept(hooker)
         return true
     }
 
