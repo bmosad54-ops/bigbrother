@@ -188,6 +188,12 @@ internal class SandboxHook(private val module: XposedInterface) {
         val matching = methods.filter { it.signature().matches("int", "int") }
         if (matching.isEmpty() || matching.size != methods.size) {
             log(Log.WARN, "file grants: getStrength overloads ${methods.map { it.signature() }}")
+            log(Log.WARN, "UriPermission methods: " + grant.declaredMethods.joinToString { m -> m.name + m.parameterTypes.map { p -> p.simpleName } + ":" + m.returnType.simpleName })
+            log(Log.WARN, "UriPermission fields: " + grant.declaredFields.joinToString { f -> f.name + ":" + f.type.simpleName })
+            runCatching {
+                val svc = Class.forName("com.android.server.uri.UriGrantsManagerService", false, classLoader)
+                log(Log.WARN, "UGMS methods: " + svc.declaredMethods.filter { m -> m.name.contains("Permission") || m.name.contains("check") || m.name.contains("Grant") }.joinToString { m -> m.name + m.parameterTypes.map { p -> p.simpleName } + ":" + m.returnType.simpleName })
+            }
             return false
         }
         val field = { name: String ->
